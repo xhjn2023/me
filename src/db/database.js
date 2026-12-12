@@ -11,11 +11,36 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   }
 })
 
+/**
+ * 当前用户 ID 缓存：getSession() 在所有 API 调用里都会被执行一次，
+ * 高频操作（种子初始化一次 30+ 次调用）会重复付出异步开销。
+ * auth 状态变化时清空，避免切换账号后拿到旧 ID。
+ */
+let cachedUid = null
+let pendingUid = null
+let authEpoch = 0
+
+supabase.auth.onAuthStateChange(() => {
+  authEpoch++
+  cachedUid = null
+  pendingUid = null
+})
+
 /** 获取当前登录用户 ID（数据访问层内部使用） */
 async function uid() {
-  const { data: { session } } = await supabase.auth.getSession()
-  if (!session?.user) throw new Error('未登录')
-  return session.user.id
+  if (cachedUid) return cachedUid
+  if (!pendingUid) {
+    const epoch = authEpoch
+    pendingUid = supabase.auth.getSession()
+      .then(({ data: { session } }) => {
+        if (!session?.user) throw new Error('未登录')
+        // 登录态在查询期间切换时，不把旧用户 ID 写回缓存
+        if (epoch === authEpoch) cachedUid = session.user.id
+        return session.user.id
+      })
+      .finally(() => { pendingUid = null })
+  }
+  return pendingUid
 }
 
 export function todayStr() {
@@ -70,14 +95,41 @@ export async function getStreakDays(records, field) {
 // camelCase → snake_case 字段名转换，避免 PostgREST 报错
 function toDbRow(data) {
   if (!data || typeof data !== 'object') return data
-  const { createdAt, ...rest } = data
-  return createdAt != null ? { ...rest, created_at: createdAt } : rest
+  const row = {}
+  for (const [key, value] of Object.entries(data)) {
+    if (value === undefined) continue
+    row[key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)] = value
+  }
+  return row
 }
 
 /** 给数据附加 user_id 后返回（用于 insert） */
 async function withUid(data) {
   const userId = await uid()
   return { ...toDbRow(data), user_id: userId }
+}
+
+/**
+ * 批量写入：N 条数据只走 1 次网络往返。
+ * uid 只解析一次，字段统一转 snake_case，Any PostgREST 表都能复用。
+ */
+export async function insertMany(table, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return []
+  const userId = await uid()
+  const payload = rows.map(row => ({ ...toDbRow(row), user_id: userId }))
+  const { data, error } = await supabase.from(table).insert(payload)
+  if (error) throw error
+  return data || []
+}
+
+/** 批量 upsert：按唯一约束一次写入多行 */
+export async function upsertMany(table, rows, onConflict) {
+  if (!Array.isArray(rows) || rows.length === 0) return []
+  const userId = await uid()
+  const payload = rows.map(row => ({ ...toDbRow(row), user_id: userId }))
+  const { data, error } = await supabase.from(table).upsert(payload, { onConflict })
+  if (error) throw error
+  return data || []
 }
 
 // ─── Tasks ───
@@ -108,6 +160,9 @@ export const tasksApi = {
       .order('date', { ascending: false }).order('priority', { ascending: false })
     if (error) throw error
     return data || []
+  },
+  async addMany(rows) {
+    return insertMany('tasks', rows)
   },
   async add(data) {
     const row = await withUid({ ...data, updated_at: Date.now() })
@@ -186,6 +241,9 @@ export const workSummariesApi = {
 
 // ─── Courses ───
 export const coursesApi = {
+  async addMany(rows) {
+    return insertMany('courses', rows)
+  },
   async getAll(category) {
     const userId = await uid()
     let q = supabase.from('courses').select('*').eq('user_id', userId)
@@ -215,6 +273,9 @@ export const coursesApi = {
 
 // ─── Reviews ───
 export const reviewsApi = {
+  async upsertMany(rows) {
+    return upsertMany('reviews', rows, 'user_id,date')
+  },
   async getByDate(date) {
     const userId = await uid()
     const { data, error } = await supabase.from('reviews').select('*').eq('user_id', userId).eq('date', date)
@@ -238,6 +299,9 @@ export const reviewsApi = {
 
 // ─── Study Records ───
 export const studyRecordsApi = {
+  async addMany(rows) {
+    return insertMany('study_records', rows)
+  },
   async getByDates(dates) {
     const userId = await uid()
     const { data, error } = await supabase.from('study_records').select('*').eq('user_id', userId).in('date', dates)
@@ -254,6 +318,9 @@ export const studyRecordsApi = {
 
 // ─── Books ───
 export const booksApi = {
+  async addMany(rows) {
+    return insertMany('books', rows)
+  },
   async getAll(category) {
     const userId = await uid()
     let q = supabase.from('books').select('*').eq('user_id', userId)
@@ -272,6 +339,9 @@ export const booksApi = {
 
 // ─── Life Records（日记·笔记）───
 export const lifeRecordsApi = {
+  async addMany(rows) {
+    return insertMany('life_records', rows)
+  },
   // 取当日笔记：置顶优先 → 创建时间倒序；默认不返回归档
   async getByDate(date, { includeArchived = false } = {}) {
     const userId = await uid()
@@ -405,6 +475,9 @@ export const weeklyReviewsApi = {
 
 // ─── Side Projects ───
 export const sideProjectsApi = {
+  async addMany(rows) {
+    return insertMany('side_projects', rows)
+  },
   async getAll() {
     const userId = await uid()
     const { data, error } = await supabase.from('side_projects').select('*').eq('user_id', userId).order('created_at', { ascending: false })
@@ -597,6 +670,26 @@ export const cognitionEntriesApi = {
     const { data, error } = await q.order('created_at', { ascending: false }).limit(limit)
     if (error) throw error
     return data || []
+  },
+  /**
+   * 历史列表 + 反馈一次查询完成（原本需要 1 + N 次串行请求）。
+   * 依赖 cognition_feedbacks.entry_id → cognition_entries.id 外键。
+   */
+  async getAllWithFeedback({ limit = 30 } = {}) {
+    const userId = await uid()
+    const { data, error } = await supabase
+      .from('cognition_entries')
+      .select('*, cognition_feedbacks!left(*)')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(limit)
+    if (error) throw error
+    return (data || []).map(entry => ({
+      ...entry,
+      feedback: Array.isArray(entry.cognition_feedbacks)
+        ? entry.cognition_feedbacks[0] || null
+        : entry.cognition_feedbacks || null
+    }))
   },
   // 取单条（用于详情页）
   async getById(id) {

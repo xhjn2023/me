@@ -43,16 +43,9 @@ export default function CognitionTab() {
 
   // 历史列表
   const { data: history, loading: histLoading, error: histError, refresh } = useAsyncData(
-    async () => {
-      const entries = await cognitionEntriesApi.getAll({ limit: 30 })
-      // 同时取反馈（批量）
-      const result = []
-      for (const e of entries) {
-        const fb = await cognitionFeedbacksApi.getByEntryId(e.id).catch(() => null)
-        result.push({ ...e, feedback: fb })
-      }
-      return result
-    },
+    // 优化前：先取 30 条条目，再逐条查反馈 = 31 次串行往返。
+    // 优化后：用外键关联查询，条目与反馈一次请求返回 = 1 轮往返。
+    () => cognitionEntriesApi.getAllWithFeedback({ limit: 30 }),
     []
   )
   const historyList = history || []

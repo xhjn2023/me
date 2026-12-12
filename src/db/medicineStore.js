@@ -74,8 +74,9 @@ export async function getState() {
   return merged
 }
 
-async function saveState(patch) {
-  const current = await getState()
+// 传入 base 时跳过一次 getState() 往返（调用方通常已经加载过 state）
+async function saveState(patch, base = null) {
+  const current = base || await getState()
   const next = { ...current, ...patch }
   await medicineStateApi.upsert({
     bottle_number: next.bottleNumber,
@@ -143,8 +144,8 @@ export async function getBottles() {
   return medicineBottlesApi.getAll()
 }
 
-async function startBottleRecord(bottleNumber, totalPills) {
-  const bottles = await getBottles()
+async function startBottleRecord(bottleNumber, totalPills, knownBottles = null) {
+  const bottles = knownBottles || await getBottles()
   if (!bottles.find(b => b.bottleNumber === bottleNumber)) {
     await medicineBottlesApi.add({
       bottleNumber,
@@ -175,30 +176,34 @@ async function performCheckin(date, { makeup = false, bottleNumber } = {}) {
   if (date > today) {
     return { ok: false, reason: makeup ? '不能对未来日期补打卡' : '不能对未来日期打卡' }
   }
-  const checkins = await getCheckins()
+  // 三项读取互不依赖：3 次串行 RTT → 1 次并行往返
+  const [checkins, state, bottles] = await Promise.all([
+    getCheckins(), getState(), getBottles()
+  ])
   if (checkins[date]) {
     return { ok: false, reason: makeup ? '该日期已打卡' : '今日已打卡' }
   }
-  const state = await getState()
   const targetNo = bottleNumber ?? state.bottleNumber
-  const bottles = await getBottles()
   const target = bottles.find(b => b.bottleNumber === targetNo)
   if (!target) return { ok: false, reason: '找不到该药瓶' }
   if (target.finishedAt) return { ok: false, reason: '该药瓶已吃完，无法打卡' }
 
   const newRemaining = Math.max(0, target.remainingPills - state.dailyDose)
   const note = `第${targetNo}瓶打卡，剩余${newRemaining}颗`
-  // 三个独立写并行（checkin + 瓶余量 + 日志），3 次 RTT → 1 次
-  await Promise.all([
+  // 四个独立写并行（checkin + 瓶余量 + 状态 + 日志），状态无需再次读取
+  const writes = [
     medicineCheckinsApi.add(date, state.dailyDose, makeup, targetNo),
     medicineBottlesApi.updateRemaining(targetNo, newRemaining),
     pushLog(makeup ? 'makeup_checkin' : 'checkin', makeup ? `补打卡 ${date}，${note}` : note)
-  ])
-  let next = null
+  ]
   if (targetNo === state.bottleNumber) {
-    next = await saveState({ remainingPills: newRemaining })
+    writes.push(saveState({ remainingPills: newRemaining }, state))
   }
-  return { ok: true, state: next || state, date }
+  await Promise.all(writes)
+  const next = targetNo === state.bottleNumber
+    ? { ...state, remainingPills: newRemaining }
+    : state
+  return { ok: true, state: next, date }
 }
 
 /** 今日打卡（对当前打卡瓶打卡） */
@@ -214,43 +219,51 @@ export async function makeupCheckin(date) {
 /** 取消今日打卡：恢复剂量到该打卡记录所属药瓶 */
 export async function uncheckinToday() {
   const today = todayStr()
-  const checkins = await getCheckins()
+  const [checkins, state, bottles] = await Promise.all([
+    getCheckins(), getState(), getBottles()
+  ])
   const rec = checkins[today]
   if (!rec) return { ok: false, reason: '今日未打卡' }
-  const state = await getState()
   const dose = rec.dose || state.dailyDose
   const targetNo = rec.bottleNumber ?? state.bottleNumber
-  const bottles = await getBottles()
   const target = bottles.find(b => b.bottleNumber === targetNo)
-  const restored = (target?.remainingPills ?? state.remainingPills) + dose
-  // 三个独立写并行（删除打卡 + 恢复瓶余量 + 日志）
-  await Promise.all([
+  const restored = Math.min(9999, (target?.remainingPills ?? state.remainingPills) + dose)
+  const writes = [
     medicineCheckinsApi.remove(today),
-    medicineBottlesApi.updateRemaining(targetNo, Math.min(9999, restored)),
+    medicineBottlesApi.updateRemaining(targetNo, restored),
     pushLog('uncheckin', `取消今日打卡（第${targetNo}瓶）`)
-  ])
-  let next = null
+  ]
   if (targetNo === state.bottleNumber) {
-    next = await saveState({ remainingPills: Math.min(9999, restored) })
+    writes.push(saveState({ remainingPills: restored }, state))
   }
-  return { ok: true, state: next || state }
+  await Promise.all(writes)
+  return {
+    ok: true,
+    state: targetNo === state.bottleNumber ? { ...state, remainingPills: restored } : state
+  }
 }
 
 /** 修改药瓶余量（非负校验），同步当前打卡瓶记录 */
 export async function setRemainingPills(count) {
   const n = clampInt(count, 0, 9999, 0)
-  const next = await saveState({ remainingPills: n })
-  await medicineBottlesApi.updateRemaining(next.bottleNumber, n)
-  await pushLog('quantity_update', `第${next.bottleNumber}瓶余量修改为${n}颗`)
-  return next
+  const state = await getState()
+  await Promise.all([
+    saveState({ remainingPills: n }, state),
+    medicineBottlesApi.updateRemaining(state.bottleNumber, n),
+    pushLog('quantity_update', `第${state.bottleNumber}瓶余量修改为${n}颗`)
+  ])
+  return { ...state, remainingPills: n }
 }
 
 /** 手动修改瓶号（≥1 校验） */
 export async function setBottleNumber(num) {
   const n = clampInt(num, 1, 9999, 1)
-  const next = await saveState({ bottleNumber: n })
-  await pushLog('bottle_change', `切换至第${n}瓶`)
-  return next
+  const state = await getState()
+  await Promise.all([
+    saveState({ bottleNumber: n }, state),
+    pushLog('bottle_change', `切换至第${n}瓶`)
+  ])
+  return { ...state, bottleNumber: n }
 }
 
 /**
@@ -260,45 +273,48 @@ export async function setBottleNumber(num) {
  * - 新瓶余量 = 单瓶标准颗数
  */
 export async function openNewBottle() {
-  const state = await getState()
-  const bottles = await getBottles()
-  // 先把当前瓶余量写回记录，确保后续计算一致
-  await medicineBottlesApi.updateRemaining(state.bottleNumber, state.remainingPills)
+  const [state, bottles] = await Promise.all([getState(), getBottles()])
   const oldBottle = bottles.find(b => b.bottleNumber === state.bottleNumber)
   const oldFinished = (oldBottle?.remainingPills ?? state.remainingPills) <= 0
-  if (oldFinished && oldBottle && !oldBottle.finishedAt) {
-    await finishBottleRecord(state.bottleNumber)
-  }
   const newNo = Math.max(0, ...bottles.map(b => b.bottleNumber)) + 1
-  await medicineBottlesApi.add({
-    bottleNumber: newNo,
-    startedAt: todayStr(),
-    finishedAt: null,
-    totalPills: state.pillsPerBottle,
-    remainingPills: state.pillsPerBottle
-  })
-  const next = await saveState({ bottleNumber: newNo, remainingPills: state.pillsPerBottle })
-  await pushLog('bottle_open', oldFinished
-    ? `第${state.bottleNumber}瓶吃完，开启第${newNo}瓶`
-    : `第${state.bottleNumber}瓶剩余${oldBottle?.remainingPills ?? state.remainingPills}颗，开启第${newNo}瓶`)
-  return next
+  // 旧瓶回写/完结、新瓶建行、状态切换、日志之间互不依赖，一次并行发出
+  const writes = [
+    medicineBottlesApi.updateRemaining(state.bottleNumber, state.remainingPills),
+    medicineBottlesApi.add({
+      bottleNumber: newNo,
+      startedAt: todayStr(),
+      finishedAt: null,
+      totalPills: state.pillsPerBottle,
+      remainingPills: state.pillsPerBottle
+    }),
+    saveState({ bottleNumber: newNo, remainingPills: state.pillsPerBottle }, state),
+    pushLog('bottle_open', oldFinished
+      ? `第${state.bottleNumber}瓶吃完，开启第${newNo}瓶`
+      : `第${state.bottleNumber}瓶剩余${oldBottle?.remainingPills ?? state.remainingPills}颗，开启第${newNo}瓶`)
+  ]
+  if (oldFinished && oldBottle && !oldBottle.finishedAt) {
+    writes.push(finishBottleRecord(state.bottleNumber))
+  }
+  await Promise.all(writes)
+  return { ...state, bottleNumber: newNo, remainingPills: state.pillsPerBottle }
 }
 
 /** 切换当前打卡瓶：把当前瓶余量写回记录，再切到目标瓶（仅允许进行中的瓶） */
 export async function switchActiveBottle(bottleNumber) {
   const n = clampInt(bottleNumber, 1, 9999, 1)
-  const state = await getState()
-  const bottles = await getBottles()
+  const [state, bottles] = await Promise.all([getState(), getBottles()])
   const target = bottles.find(b => b.bottleNumber === n)
   if (!target) return { ok: false, reason: '找不到该药瓶' }
   if (target.finishedAt) return { ok: false, reason: '该药瓶已吃完，不可切换打卡' }
-  const next = await saveState({ bottleNumber: n, remainingPills: target.remainingPills })
-  // 旧瓶余量回写 + 日志并行
   await Promise.all([
+    saveState({ bottleNumber: n, remainingPills: target.remainingPills }, state),
     medicineBottlesApi.updateRemaining(state.bottleNumber, state.remainingPills),
     pushLog('bottle_switch', `切换打卡至第${n}瓶（剩余${target.remainingPills}颗）`)
   ])
-  return { ok: true, state: next }
+  return {
+    ok: true,
+    state: { ...state, bottleNumber: n, remainingPills: target.remainingPills }
+  }
 }
 
 /** 更新设置（含字段校验） */
@@ -309,9 +325,12 @@ export async function updateSettings(patch) {
   if (clean.lowThreshold !== undefined) clean.lowThreshold = clampInt(clean.lowThreshold, 0, 9999, 5)
   if (clean.bottleNumber !== undefined) clean.bottleNumber = clampInt(clean.bottleNumber, 1, 9999, 1)
   if (clean.remainingPills !== undefined) clean.remainingPills = clampInt(clean.remainingPills, 0, 9999, 0)
-  const next = await saveState(clean)
-  await pushLog('settings_update', '更新用药设置')
-  return next
+  const state = await getState()
+  await Promise.all([
+    saveState(clean, state),
+    pushLog('settings_update', '更新用药设置')
+  ])
+  return { ...state, ...clean }
 }
 
 /** 预估吃完日期（纯函数，需传入 checkedToday 状态）
@@ -334,11 +353,14 @@ export function isLowSupply(state) {
 
 /** 初始化：首次进入补一条当前瓶记录 + 初始化状态行 */
 export async function initMedicine() {
-  let state = await getState()
+  // getState 内部已查询 medicine_state，原本又查一次，这里并行复用结果
+  const [state, exists, bottles] = await Promise.all([
+    getState(), medicineStateApi.get(), getBottles()
+  ])
+  const writes = []
   // 如果 state 表为空，插入默认行
-  const exists = await medicineStateApi.get()
   if (!exists) {
-    await medicineStateApi.upsert({
+    writes.push(medicineStateApi.upsert({
       bottle_number: state.bottleNumber,
       remaining_pills: state.remainingPills,
       pills_per_bottle: state.pillsPerBottle,
@@ -346,13 +368,13 @@ export async function initMedicine() {
       reminder_time: state.reminderTime,
       low_threshold: state.lowThreshold,
       created_at: state.createdAt
-    })
+    }))
   }
   // 首次进入补一条当前瓶记录
-  const bottles = await getBottles()
   if (bottles.length === 0) {
-    await startBottleRecord(state.bottleNumber, state.pillsPerBottle)
+    writes.push(startBottleRecord(state.bottleNumber, state.pillsPerBottle, bottles))
   }
+  await Promise.all(writes)
   return state
 }
 
