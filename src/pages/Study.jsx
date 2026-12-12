@@ -6,6 +6,7 @@ import {
   SectionHeader, ProgressBar, Icon, showToast
 } from '../components/ui'
 import { COURSE_OUTLINES } from './study/courses'
+import BookNotes from './study/BookNotes'
 
 const CATEGORIES = ['全部', '人事专业', '超市经营', '内心能量', '人生智慧', '摄影']
 
@@ -123,6 +124,8 @@ function speakSentence(sentence) {
 }
 
 export default function Study() {
+  // 学习页内的子模块切换：课程学习 / 读书笔记
+  const [subView, setSubView] = useState('courses') // courses | books
   const [activeTab, setActiveTab] = useState('人事专业')
   const [weekStudyHours, setWeekStudyHours] = useState(0)
   const [streakDays, setStreakDays] = useState(0)
@@ -165,6 +168,23 @@ export default function Study() {
         icon="graduationCap"
       />
 
+      {/* 子模块切换：课程学习 / 读书笔记 */}
+      <div className="px-4 mt-4">
+        <ChipGroup
+          items={[
+            { value: 'courses', label: '课程学习' },
+            { value: 'books', label: '读书笔记' },
+          ]}
+          value={subView}
+          onChange={setSubView}
+          color="emerald"
+        />
+      </div>
+
+      {subView === 'books' && <BookNotes />}
+
+      {subView === 'courses' && (
+      <>
       {/* 每日精选格言（点击可刷新） */}
       <div className="px-4 mt-4">
         <div
@@ -376,6 +396,8 @@ export default function Study() {
           )}
         </div>
       </div>
+      </>
+      )}
     </div>
   )
 }
