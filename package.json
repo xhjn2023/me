@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "stress-test": "node tests/stress-test.mjs",
     "perf:seed": "node --no-warnings --experimental-loader ./scripts/node-loader.mjs scripts/perf-seed.mjs",
-    "test": "node --test tests/englishStore.test.mjs tests/lifeStore.test.mjs",
+    "perf:cache": "node scripts/perf-cache.mjs",
+    "test": "node --test tests/englishStore.test.mjs tests/lifeStore.test.mjs tests/asyncCache.test.mjs",
     "deploy:cf": "wrangler pages deploy dist --project-name=me-workbench --branch=main"
   },
   "dependencies": {

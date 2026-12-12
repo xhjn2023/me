@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js'
+import { invalidateCache, clearCache } from '../hooks/asyncCache'
 
 const SUPABASE_URL = 'https://cszkekdciqgimsvfgons.supabase.co'
 const SUPABASE_ANON_KEY = 'sb_publishable_EgAro7H2v76ZHWTbzeN0vA_SToYDLgx'
@@ -20,10 +21,13 @@ let cachedUid = null
 let pendingUid = null
 let authEpoch = 0
 
-supabase.auth.onAuthStateChange(() => {
+supabase.auth.onAuthStateChange((event) => {
   authEpoch++
   cachedUid = null
   pendingUid = null
+  // 账号切换不能复用上一个用户的数据缓存
+  if (event === 'SIGNED_OUT') clearCache()
+  else if (event === 'SIGNED_IN' || event === 'USER_UPDATED') invalidateCache()
 })
 
 /** 获取当前登录用户 ID（数据访问层内部使用） */

@@ -1,5 +1,6 @@
 import { tasksApi, studyRecordsApi, todayStr, formatDateCN, getStreakDays } from '../db/database'
 import { useAsyncData } from '../hooks/useAsyncData'
+import { cachedFetch } from '../hooks/asyncCache'
 import { useEffect, useMemo, useState } from 'react'
 import { PageHeader, Stat, Card, Icon } from '../components/ui'
 import { HEALING_QUOTES } from './healingQuotes'
@@ -40,7 +41,7 @@ export default function Dashboard({ onNavigate }) {
   useEffect(() => {
     let cancelled = false
     const weekDates = getWeekDateRange()
-    studyRecordsApi.getByDates(weekDates).then(records => {
+    cachedFetch('dashboard:studyWeek', () => studyRecordsApi.getByDates(weekDates)).then(records => {
       if (cancelled) return
       const total = records.reduce((sum, r) => sum + (r.duration || 0), 0)
       setStudyTime(Math.round(total / 60))

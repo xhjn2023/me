@@ -80,7 +80,7 @@ export default function WorkSummary() {
 
   const { data: summary, loading, refresh } = useAsyncData(
     fetchSummary,
-    [type, period.date]
+    [type, period.date, period.periodStart, period.periodEnd]
   )
 
   const { data: historyList, loading: historyLoading, refresh: refreshHistory } = useAsyncData(

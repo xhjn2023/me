@@ -1,4 +1,4 @@
-import { tasksApi, coursesApi, booksApi, reviewsApi, studyRecordsApi, lifeRecordsApi, sideProjectsApi, todayStr } from './database'
+import { tasksApi, coursesApi, booksApi, reviewsApi, studyRecordsApi, lifeRecordsApi, sideProjectsApi, todayStr, supabase } from './database'
 import { PHOTOGRAPHY_COURSES } from '../pages/study/courses'
 
 // 摄影课程种子数据（剥离章节大纲，只存基础信息进数据库）
@@ -53,6 +53,36 @@ const defaultApis = {
   studyRecordsApi, lifeRecordsApi, sideProjectsApi
 }
 
+// 24 小时内认为种子数据已就绪，跳过 6 次存在性检查（本地标记，按用户隔离）
+const SEED_FLAG_PREFIX = 'mwa:seed:'
+const SEED_TTL = 24 * 60 * 60 * 1000
+
+async function getSeedFlagKey() {
+  try {
+    const { data: { session } } = await supabase.auth.getSession()
+    return session?.user?.id ? `${SEED_FLAG_PREFIX}${session.user.id}` : null
+  } catch {
+    return null
+  }
+}
+
+function seedRecentlyDone(key) {
+  if (!key || typeof window === 'undefined') return false
+  try {
+    const raw = window.localStorage.getItem(key)
+    return Boolean(raw) && Date.now() - Number(raw) < SEED_TTL
+  } catch {
+    return false
+  }
+}
+
+function markSeedDone(key) {
+  if (!key || typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(key, String(Date.now()))
+  } catch { /* 存储不可用时静默降级 */ }
+}
+
 /**
  * 初始化种子数据。
  * 优化前：6 次存在性检查 + 28 次逐条写入，共 34 次串行网络往返（美东 RTT 约 8.5s）。
@@ -65,6 +95,12 @@ export async function initializeData(apis = defaultApis) {
     studyRecordsApi: S, lifeRecordsApi: L, sideProjectsApi: P
   } = apis
   try {
+    const flagKey = await getSeedFlagKey()
+    if (seedRecentlyDone(flagKey)) {
+      console.log('✅ 种子数据已就绪（本地标记，跳过网络检查）')
+      return
+    }
+
     const today = todayStr()
     // 所有存在性检查互不依赖，一次并行发出
     const [
@@ -105,6 +141,7 @@ export async function initializeData(apis = defaultApis) {
     }
 
     await Promise.all(writes)
+    markSeedDone(flagKey)
     if (writes.length) console.log(`✅ 种子数据就绪（${writes.length} 个批量请求）`)
     else console.log('✅ 数据库已有数据，跳过初始化')
   } catch (err) {

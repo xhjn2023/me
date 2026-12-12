@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import * as medicine from '../db/medicineStore'
+import { cachedFetch } from '../hooks/asyncCache'
 import {
   PageHeader, Card, Button, Input, Chip, BottomSheet, ProgressBar,
   EmptyState, LoadingState, Icon, showToast, ConfirmDialog
@@ -44,10 +45,10 @@ export default function Medicine() {
   // 统一刷新：从 Supabase 重新拉取所有数据
   const refreshAll = useCallback(async () => {
     const [st, ck, lg, bt] = await Promise.all([
-      medicine.getState(),
-      medicine.getCheckins(),
-      medicine.getLogs(),
-      medicine.getBottles()
+      cachedFetch('medicine:state', () => medicine.getState()),
+      cachedFetch('medicine:checkins', () => medicine.getCheckins()),
+      cachedFetch('medicine:logs', () => medicine.getLogs()),
+      cachedFetch('medicine:bottles', () => medicine.getBottles())
     ])
     setState(st)
     setCheckins(ck)
